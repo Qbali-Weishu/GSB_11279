@@ -1077,6 +1077,12 @@ class NetworkMonitorMainWindow(QMainWindow):
         
         self.status_bar.addPermanentWidget(QLabel("  |  "))
         
+        self.sudo_status_label = QLabel("sudo: 未检测")
+        self.sudo_status_label.setStyleSheet("font-weight: bold; color: #ffc107;")
+        self.status_bar.addPermanentWidget(self.sudo_status_label)
+        
+        self.status_bar.addPermanentWidget(QLabel("  |  "))
+        
         self.last_update_label = QLabel("最后更新: --")
         self.last_update_label.setStyleSheet("font-weight: bold;")
         self.status_bar.addPermanentWidget(self.last_update_label)
@@ -1085,6 +1091,7 @@ class NetworkMonitorMainWindow(QMainWindow):
         self.ssh.set_connection_callback('connected', self._on_ssh_connected)
         self.ssh.set_connection_callback('disconnected', self._on_ssh_disconnected)
         self.ssh.set_connection_callback('connection_error', self._on_ssh_error)
+        self.ssh.set_sudo_password_callback(self._request_sudo_password)
         
     def _startup_sequence(self):
         if not self.ssh.host or not self.ssh.username:
@@ -1139,6 +1146,40 @@ class NetworkMonitorMainWindow(QMainWindow):
         self.connection_status_label.setStyleSheet("color: #dc3545; font-weight: bold;")
         self._refresh_timer.stop()
         
+    def _request_sudo_password(self) -> Optional[str]:
+        dialog = PasswordDialog(
+            "需要sudo密码",
+            "当前操作需要sudo权限。请输入sudo密码：",
+            parent=self,
+            is_sudo=True
+        )
+        
+        if dialog.exec_() == QDialog.Accepted:
+            password = dialog.get_password()
+            if password:
+                if dialog.should_save():
+                    self.ssh.set_sudo_password(password)
+                return password
+        return None
+        
+    def _update_sudo_status(self):
+        sudo_available = self.ssh.is_sudo_available()
+        
+        if sudo_available is None:
+            self.sudo_status_label.setText("sudo: 未检测")
+            self.sudo_status_label.setStyleSheet("font-weight: bold; color: #ffc107;")
+        elif sudo_available:
+            self.sudo_status_label.setText("sudo: 可用 ✓")
+            self.sudo_status_label.setStyleSheet("font-weight: bold; color: #28a745;")
+        else:
+            reason = self.ssh.get_sudo_failed_reason()
+            if self.ssh.needs_sudo_password():
+                self.sudo_status_label.setText("sudo: 需要密码")
+                self.sudo_status_label.setStyleSheet("font-weight: bold; color: #fd7e14;")
+            else:
+                self.sudo_status_label.setText("sudo: 不可用")
+                self.sudo_status_label.setStyleSheet("font-weight: bold; color: #dc3545;")
+                
     def _on_ssh_error(self, error: Exception):
         pass
         
@@ -1186,6 +1227,8 @@ class NetworkMonitorMainWindow(QMainWindow):
             
         try:
             self._connections = self.monitor.get_all_connections()
+            
+            self._update_sudo_status()
             
             self._connection_history.append({
                 'timestamp': datetime.now(),
@@ -1269,19 +1312,69 @@ class NetworkMonitorMainWindow(QMainWindow):
             
             self._refresh_connections()
         else:
+            sudo_available = self.ssh.is_sudo_available()
+            needs_password = self.ssh.needs_sudo_password()
+            
             msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Information)
-            msg.setWindowTitle("提示")
-            msg.setText(
-                f'<span style="font-size: 13px;">'
-                f'无法获取进程PID。<br><br>'
-                f'<b>进程信息:</b> {process_info}<br><br>'
-                f'<span style="color: #ffc107;">可能需要root权限才能查看进程信息。</span><br>'
-                f'尝试使用sudo运行命令或配置sudo密码。'
-                f'</span>'
-            )
-            msg.setStandardButtons(QMessageBox.Ok)
-            msg.exec_()
+            msg.setIcon(QMessageBox.Warning)
+            msg.setWindowTitle("需要sudo权限")
+            
+            if needs_password:
+                msg.setText(
+                    f'<span style="font-size: 14px;">'
+                    f'<b style="color: #dc3545;">无法获取进程PID</b><br><br>'
+                    f'当前连接缺少sudo权限，无法查看完整的进程信息。<br><br>'
+                    f'<b>检测到的问题:</b><br>'
+                    f'• sudo需要密码，但密码未配置或错误<br><br>'
+                    f'<b>解决方案:</b><br>'
+                    f'1. 点击下方"配置sudo密码"按钮输入密码<br>'
+                    f'2. 或者使用root用户重新连接SSH'
+                    f'</span>'
+                )
+                msg.setStandardButtons(QMessageBox.Yes | QMessageBox.Ok)
+                msg.setDefaultButton(QMessageBox.Yes)
+                
+                yes_button = msg.button(QMessageBox.Yes)
+                yes_button.setText("配置sudo密码")
+                
+                ok_button = msg.button(QMessageBox.Ok)
+                ok_button.setText("取消")
+                
+                result = msg.exec_()
+                
+                if result == QMessageBox.Yes:
+                    if self._request_sudo_password():
+                        self._refresh_connections()
+                        QMessageBox.information(
+                            self, "密码已配置",
+                            "sudo密码已配置！请再次双击连接查看进程详情。"
+                        )
+            else:
+                msg.setText(
+                    f'<span style="font-size: 14px;">'
+                    f'<b style="color: #dc3545;">无法获取进程PID</b><br><br>'
+                    f'<b>进程信息:</b> {process_info}<br><br>'
+                    f'<b>可能的原因:</b><br>'
+                    f'• 非root用户缺少权限<br>'
+                    f'• ss/netstat命令无法显示进程信息<br><br>'
+                    f'<b>建议:</b><br>'
+                    f'1. 点击"修改配置"按钮重新配置连接<br>'
+                    f'2. 或者使用root用户连接'
+                    f'</span>'
+                )
+                msg.setStandardButtons(QMessageBox.Yes | QMessageBox.Ok)
+                msg.setDefaultButton(QMessageBox.Yes)
+                
+                yes_button = msg.button(QMessageBox.Yes)
+                yes_button.setText("修改配置")
+                
+                ok_button = msg.button(QMessageBox.Ok)
+                ok_button.setText("取消")
+                
+                result = msg.exec_()
+                
+                if result == QMessageBox.Yes:
+                    self._show_config_dialog()
             
     def closeEvent(self, event):
         self._is_closing = True

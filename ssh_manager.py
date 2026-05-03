@@ -29,8 +29,26 @@ class SSHManager:
         self._connection_callbacks: Dict[str, Callable] = {}
         self._last_error: Optional[Exception] = None
         
+        self._sudo_available: Optional[bool] = None
+        self._sudo_failed_reason: Optional[str] = None
+        self._sudo_password_callback: Optional[Callable] = None
+        
     def set_sudo_password(self, password: str):
         self.sudo_password = password
+        self._sudo_available = None
+        self._sudo_failed_reason = None
+        
+    def set_sudo_password_callback(self, callback: Callable):
+        self._sudo_password_callback = callback
+        
+    def is_sudo_available(self) -> Optional[bool]:
+        return self._sudo_available
+        
+    def get_sudo_failed_reason(self) -> Optional[str]:
+        return self._sudo_failed_reason
+        
+    def needs_sudo_password(self) -> bool:
+        return self._sudo_available is False and 'password' in (self._sudo_failed_reason or '').lower()
         
     def set_connection_callback(self, event: str, callback: Callable):
         self._connection_callbacks[event] = callback
@@ -159,10 +177,29 @@ class SSHManager:
             needs_sudo = True
             
         if not output or needs_sudo:
-            output, error = self.execute_command(command, timeout, use_sudo=True, sudo_password_callback=sudo_password_callback)
+            actual_callback = sudo_password_callback or self._sudo_password_callback
             
-            if error and 'permission denied' in error.lower():
+            output, error = self.execute_command(command, timeout, use_sudo=True, sudo_password_callback=actual_callback)
+            
+            if error and any(keyword in error.lower() for keyword in ['permission denied', '[sudo] password', 'incorrect password']):
+                self._sudo_available = False
+                self._sudo_failed_reason = error
+                
+                if actual_callback and ('[sudo] password' in error or 'password' in error.lower()):
+                    new_password = actual_callback()
+                    if new_password:
+                        self.sudo_password = new_password
+                        output, error = self.execute_command(command, timeout, use_sudo=True, sudo_password_callback=None)
+                        if output and not ('permission denied' in (error or '').lower()):
+                            self._sudo_available = True
+                            self._sudo_failed_reason = None
+                            return output, error, True
+                        
                 return output, error, True
+            
+            if output and output.strip():
+                self._sudo_available = True
+                self._sudo_failed_reason = None
                 
             return output, error, True
             
